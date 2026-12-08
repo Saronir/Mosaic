@@ -10,6 +10,8 @@
 #include <QSet>
 #include <stdexcept>
 #include <utility>
+#include <vector>
+#include <QRegularExpression>
 
 namespace {
 struct Response { QByteArray bytes; int status=0; QString error; };
@@ -39,33 +41,49 @@ void FetchWorker::run() {
                 if(file.open(QIODevice::ReadOnly) && file.size()<=20*1024*1024) { auto url=QUrl::fromLocalFile(path).toString(); if(!db.store(collection.id,Candidate{url,url,QFileInfo(path).fileName(),{},"Local file",{}},file.readAll())) ++skipped; } else ++skipped;
                 total=db.count(collection.id); emit progress(++processed,localFiles.size(),QString("Importing: %1 images in collection").arg(total)); }
         } else {
-            auto provider=ImageProvider::create(collection.provider); QNetworkAccessManager manager;
+            QNetworkAccessManager manager;
             QStringList queries; if(collection.independent) {for(const auto &s:collection.keywords.split(',',Qt::SkipEmptyParts)) if(!s.trimmed().isEmpty()) queries << s.trimmed();} else queries << collection.keywords;
-            QList<int> last; for(int i=0;i<queries.size();++i) last << 100;
-            bool stop=false;
-            // Round-robin pages so independent keywords contribute before a large query fills the target.
-            for(int page=1;page<=100 && total<collection.target && !stop && !isInterruptionRequested();++page) {
+            struct Job { QString name, query; std::unique_ptr<ImageProvider> provider; int last=100; };
+            std::vector<Job> jobs;
+            for(const auto &name:collection.provider.split(',',Qt::SkipEmptyParts))
+                for(const auto &query:queries) jobs.push_back({name.trimmed(),query,ImageProvider::create(name.trimmed()),100});
+            QSet<QString> disabled;
+            auto reject=[&](const Candidate &c) {
+                const QString metadata=c.title+" "+c.metadata+" "+c.creator;
+                for(const auto &raw:collection.rejected.split(',',Qt::SkipEmptyParts)) {
+                    QString term=raw.trimmed(); if(term.isEmpty()) continue;
+                    QRegularExpression pattern("(?<![\\p{L}\\p{N}])"+QRegularExpression::escape(term)+"(?![\\p{L}\\p{N}])",QRegularExpression::CaseInsensitiveOption);
+                    if(pattern.match(metadata).hasMatch()) return true;
+                }
+                return false;
+            };
+            // Round-robin both providers and keyword groups, with a shared target.
+            for(int page=1;page<=100 && total<collection.target && !isInterruptionRequested();++page) {
                 bool any=false;
-                for(int k=0;k<queries.size() && total<collection.target && !stop && !isInterruptionRequested();++k) {
-                    if(page>last[k]) continue; any=true; progressNow(QString("Searching %1, page %2").arg(queries[k]).arg(page));
-                    auto response=get(manager,provider->searchUrl(queries[k],page),4*1024*1024,*this);
+                for(auto &job:jobs) {
+                    if(total>=collection.target || isInterruptionRequested()) break;
+                    if(page>job.last || disabled.contains(job.name)) continue; any=true;
+                    progressNow(QString("%1: %2, page %3").arg(job.name,job.query).arg(page));
+                    auto response=get(manager,job.provider->searchUrl(job.query,page,collection.rejected),4*1024*1024,*this);
                     if(isInterruptionRequested()) break;
-                    if(!response.error.isEmpty()) {emit report(QString("Search stopped (HTTP %1): %2. Retry later if rate limited.").arg(response.status).arg(response.error)); stop=true; break;}
-                    auto result=provider->parse(response.bytes); last[k]=result.images.isEmpty()?page:result.lastPage;
+                    if(!response.error.isEmpty()) {emit report(QString("%1 stopped (HTTP %2): %3").arg(job.name).arg(response.status).arg(response.error)); disabled.insert(job.name); continue;}
+                    SearchPage result;
+                    try {result=job.provider->parse(response.bytes);} catch(const std::exception &e) {emit report(job.name+": "+e.what()); disabled.insert(job.name); continue;}
+                    job.last=result.images.isEmpty()?page:result.lastPage;
                     for(const auto &c:result.images) {
                         if(total>=collection.target || isInterruptionRequested()) break;
-                        if(c.url.isEmpty() || seen.contains(c.url)) continue; seen.insert(c.url);
+                        if(c.url.isEmpty() || reject(c) || db.blockedUrl(c.url)) {++skipped; continue;}
+                        if(seen.contains(c.url)) continue; seen.insert(c.url);
                         if(!db.linkKnownUrl(collection.id,c.url)) {
                             auto image=get(manager,QUrl(c.url),20*1024*1024,*this);
                             if(isInterruptionRequested()) break;
-                            if(image.status==429) {emit report("Image host rate limited the fetch; stopping rather than retrying aggressively."); stop=true; break;}
+                            if(image.status==429) {emit report(job.name+": image host rate limited; stopping this provider."); disabled.insert(job.name); break;}
                             if(!image.error.isEmpty() || !db.store(collection.id,c,image.bytes)) ++skipped;
                             QThread::msleep(250);
                         }
-                        total=db.count(collection.id); progressNow(QString("Saved %1 / %2 (%3 skipped)").arg(total).arg(collection.target).arg(skipped));
+                        total=db.count(collection.id); progressNow(QString("%1: saved %2 / %3 (%4 skipped)").arg(job.name).arg(total).arg(collection.target).arg(skipped));
                     }
-                    // At most one search request per two seconds, even if all results were cached.
-                    for(int t=0;t<20 && !isInterruptionRequested() && !stop;++t) QThread::msleep(100);
+                    for(int t=0;t<20 && !isInterruptionRequested();++t) QThread::msleep(100);
                 }
                 if(!any) break;
             }

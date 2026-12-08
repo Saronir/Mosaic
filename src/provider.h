@@ -9,7 +9,7 @@ struct SearchPage { QList<Candidate> images; int lastPage; };
 class ImageProvider {
 public:
     virtual ~ImageProvider() = default;
-    virtual QUrl searchUrl(const QString &keywords, int page) const = 0;
+    virtual QUrl searchUrl(const QString &keywords, int page, const QString &rejected) const = 0;
     virtual SearchPage parse(const QByteArray &json) const = 0;
     static std::unique_ptr<ImageProvider> create(const QString &name);
 };
